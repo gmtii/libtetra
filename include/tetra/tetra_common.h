@@ -173,7 +173,7 @@ enum tetra_dmo_chan_state {
     TETRA_DMO_SDS_OCCUPIED,
 };
 
-/** DMO communication type, EN 300 396-3 clause 9.3.10. */
+/** DMO communication type, EN 300 396-3 clause 9.3.3. */
 enum tetra_dmo_comm {
     TETRA_DMO_DIRECT = 0,   /**< Direct MS-MS. */
     TETRA_DMO_REP = 1,      /**< Through a DM-REP. */

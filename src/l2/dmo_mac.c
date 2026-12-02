@@ -42,10 +42,10 @@ static bool parse_addr(struct bitrd *b, struct tetra_dmo_hdr *h,
         h->mni = br_get(b, 24);
     h->msg_type = (uint8_t)br_get(b, 5);
     /*
-     * Colour code: from the MNI, or through a gateway from the gateway
-     * address (EN 300 396-5 clause 8.2.4).
+     * Colour code: from the MNI, or through a repeater or gateway from its
+     * address (EN 300 396-4 and EN 300 396-5, clause 8.2.4).
      */
-    h->ckey = h->comm_type >= TETRA_DMO_GATE ? h->relay : h->mni;
+    h->ckey = h->comm_type != TETRA_DMO_DIRECT ? h->relay : h->mni;
     return !b->err;
 }
 

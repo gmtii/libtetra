@@ -29,7 +29,7 @@ struct tetra_dmo_hdr {
     bool master_link;  /* repeater operation: sent on the master link */
     bool from_gateway; /* gateway generated message */
     uint16_t relay;    /* repeater or gateway address */
-    uint32_t ckey;     /* colour code key: MNI, or the gateway address */
+    uint32_t ckey;     /* colour code key: MNI, or the relay's address */
     uint8_t aie;
     uint8_t frame_countdown;
     uint8_t dst_type;

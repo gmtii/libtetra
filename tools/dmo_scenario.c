@@ -182,7 +182,7 @@ unsigned scn_dsb_frag(struct dmo_scn *s, const struct scn_msg *m, uint8_t nfrag)
 
 static uint32_t dcc(const struct dmo_scn *s)
 {
-    uint32_t key = s->comm >= 2 ? s->relay : s->mni;
+    uint32_t key = s->comm ? s->relay : s->mni;
 
     return tetra_scramb_init(tetra_dmo_colour_code(key, s->src));
 }
