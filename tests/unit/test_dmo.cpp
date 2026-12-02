@@ -6,6 +6,8 @@
 #include <vector>
 
 #include <tetra/tetra.h>
+#include <tetra/tetra_coding.h>
+#include <tetra/tetra_tx.h>
 #include "../../tools/dmo_scenario.h"
 
 namespace
@@ -397,4 +399,51 @@ TEST_CASE("DMO receiver filters by address when not promiscuous", "[dmo]")
     REQUIRE(b.calls.empty());
     REQUIRE(b.traffic.empty());
     REQUIRE(b.sds.size() == 2);
+}
+
+namespace
+{
+
+void count_locks(void *user, const struct tetra_event *ev)
+{
+    if (ev->type == TETRA_EV_SYNC && ev->u.sync.locked)
+        ++*static_cast<unsigned *>(user);
+}
+
+} // namespace
+
+TEST_CASE("DMO and TMO receivers leave each other's signal alone", "[dmo]")
+{
+    static struct tetra_tmo_rx tmo;
+    static struct tetra_dmo_rx dmo;
+    struct tetra_rx_config k = promisc();
+    unsigned locks = 0;
+    std::vector<slot_rec> v;
+
+    k.cb = count_locks;
+    k.user = &locks;
+    tetra_tmo_init(&tmo, &k);
+    record(v, 0, false, false);
+    for (auto &sl : v)
+        tetra_tmo_push_bits(&tmo, sl.bits.data(), 510);
+    REQUIRE(locks == 0);
+    REQUIRE(tetra_tmo_crc_ok(&tmo) == 0);
+
+    /* TMO sync burst: system code 1 */
+    uint8_t t1[60] = { 0, 0, 0, 1 }, sb[120], bb[30] = {}, b2[216] = {};
+    uint8_t slot[510];
+
+    tetra_encode_sch(TETRA_SCH_S, t1, tetra_scramb_init(0), sb);
+    tetra_tmo_build_sb(slot, sb, bb, b2);
+    tetra_dmo_init(&dmo, &k);
+    for (unsigned i = 0; i < 20; i++)
+        tetra_dmo_push_bits(&dmo, slot, 510);
+    REQUIRE(locks == 0);
+    /* the same with a DMO system code is taken */
+    t1[0] = 1;
+    tetra_encode_sch(TETRA_SCH_S, t1, tetra_scramb_init(0), sb);
+    tetra_tmo_build_sb(slot, sb, bb, b2);
+    for (unsigned i = 0; i < 20; i++)
+        tetra_dmo_push_bits(&dmo, slot, 510);
+    REQUIRE(locks == 1);
 }

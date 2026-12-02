@@ -98,8 +98,13 @@ static bool decode_sch_s(struct tetra_dmo_rx *rx, uint32_t s)
     int8_t *sb = rx->ws.in;
 
     rxcore_copy(&rx->core, s + DMO_DSB_SB, sb, 120);
-    return lmac_decode(&rx->ws, LMAC_SCH_S, sb, tetra_scramb_init(0),
-                       rx->blk[0]);
+    if (!lmac_decode(&rx->ws, LMAC_SCH_S, sb, tetra_scramb_init(0), rx->blk[0]))
+        return false;
+    /*
+     * A TMO synchronisation burst looks the same: system code 0xxx
+     * (EN 300 396-3 clause 9.3.29).
+     */
+    return bit_at(rx->blk[0], 0);
 }
 
 static void process_dsb(struct tetra_dmo_rx *rx, uint32_t s)

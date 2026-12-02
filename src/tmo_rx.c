@@ -185,8 +185,10 @@ static bool bsch_block(struct tetra_tmo_rx *rx, uint32_t s)
     int8_t *sb = rx->ws.in;
 
     rxcore_copy(&rx->core, s + TMO_SB_SB, sb, 120);
-    return lmac_decode(&rx->ws, LMAC_SCH_S, sb, tetra_scramb_init(0),
-                       rx->blk[0]);
+    if (!lmac_decode(&rx->ws, LMAC_SCH_S, sb, tetra_scramb_init(0), rx->blk[0]))
+        return false;
+    /* A DMO synchronisation burst looks the same: system code 1xxx */
+    return !bit_at(rx->blk[0], 0);
 }
 
 static bool decode_bsch(struct tetra_tmo_rx *rx, uint32_t s)
