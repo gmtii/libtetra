@@ -51,6 +51,7 @@ FILES=(
     tools/dmo_scenario.c
     tools/dmo_scenario.h
     tools/tetra_demod.c
+    tools/tetra_dmo_gen.c
     tools/tetra_gen.c
     tools/tetra_rx.c
 )
