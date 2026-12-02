@@ -32,6 +32,8 @@ struct dmo_scn {
     bool slave_link;   /* repeater operation: sent on the slave link */
     bool from_gateway; /* gateway generated message */
     uint16_t relay;    /* repeater or gateway address */
+    bool no_dst;       /* gateway message from a DM-MS: source only */
+    bool no_src;       /* gateway message from the gateway: no source */
     bool pseudo;       /* pseudo SSIs: no MNI through a gateway */
 };
 

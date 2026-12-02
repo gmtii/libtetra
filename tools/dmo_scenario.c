@@ -90,9 +90,13 @@ static unsigned addr_type(const struct dmo_scn *s)
 static void put_addr(const struct dmo_scn *s, uint8_t *pdu, unsigned *pos,
                      bool no_src)
 {
-    bw_put(pdu, pos, addr_type(s), 2);
-    bw_put(pdu, pos, s->dst, 24);
-    if (no_src) {
+    if (s->no_dst) {
+        bw_put(pdu, pos, 2, 2);
+    } else {
+        bw_put(pdu, pos, addr_type(s), 2);
+        bw_put(pdu, pos, s->dst, 24);
+    }
+    if (no_src || s->no_src) {
         bw_put(pdu, pos, 2, 2);
     } else {
         bw_put(pdu, pos, addr_type(s), 2);

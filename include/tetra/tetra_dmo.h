@@ -44,8 +44,11 @@ struct tetra_dmo_hdr {
 
 struct tetra_dmo_frag {
     bool active;
-    bool started; /* first SCH/F expected */
-    uint8_t remaining;
+    bool started;    /* a fragment has been appended */
+    bool miss;       /* a fragment of this frame did not decode */
+    uint8_t count;   /* fragments appended */
+    uint8_t done_fn; /* frame of the last one */
+    uint8_t idle;    /* frames since */
     struct tetra_dmo_hdr hdr;
     uint32_t dcc;
     uint16_t nbits;
@@ -114,10 +117,10 @@ struct tetra_dmo_rx {
     uint8_t sync_pdu[24]; /* SCH/S + SCH/H, 184 bits */
     int8_t tch[TETRA_TCH_BITS];
     /*
-     * Fragmented messages, reassembled per link: through a repeater the
-     * master link and the slave link each carry the whole message.
+     * Fragmented message. Through a repeater each fragment comes on the
+     * master link, then on the slave link: the first that decodes counts.
      */
-    struct tetra_dmo_frag frag[2];
+    struct tetra_dmo_frag frag;
     uint8_t link; /* link of the burst being decoded: 0 master, 1 slave */
 
     /*
@@ -131,7 +134,9 @@ struct tetra_dmo_rx {
         enum tetra_half half[2];
         int score;
     } pend;
+    /* the traffic, or a fragment that did not decode: frame it is of */
     int8_t pend_tch[TETRA_TCH_BITS];
+    uint8_t pend_frag_fn;
     struct tetra_speech_ws sws;
 };
 

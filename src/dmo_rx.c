@@ -142,8 +142,8 @@ static void process_dsb(struct tetra_dmo_rx *rx, uint32_t s)
 
 static uint32_t dnb_scramb(const struct tetra_dmo_rx *rx, bool sch_f)
 {
-    if (sch_f && rx->frag[rx->link].active)
-        return tetra_scramb_init(rx->frag[rx->link].dcc);
+    if (sch_f && rx->frag.active)
+        return tetra_scramb_init(rx->frag.dcc);
     return tetra_scramb_init(rx->dcc);
 }
 
@@ -185,6 +185,34 @@ static void process_dnb(struct tetra_dmo_rx *rx, uint32_t s, bool train_n)
                          rx->blk[0]);
         if (ok)
             alive(rx);
+        if (!ok && dmo_repeated(rx) && rx->frag.active) {
+            /* neither copy alone: both together */
+            rxcore_copy(&rx->core, s + DMO_DNB_BLK1, b, 216);
+            rxcore_copy(&rx->core, s + DMO_DNB_BLK2, b + 216, 216);
+            if (rx->link == 0) {
+                dmo_traffic_flush(rx);
+                memcpy(rx->pend_tch, b, sizeof(rx->pend_tch));
+                rx->pend_frag_fn = rx->t.fn;
+            } else if (rx->pend_frag_fn == rx->t.fn) {
+                soft_add(b, rx->pend_tch, 432);
+                ok = lmac_decode(&rx->ws, LMAC_SCH_F, b, dnb_scramb(rx, true),
+                                 rx->blk[0]);
+                if (ok)
+                    alive(rx);
+            }
+        }
+        if (rx->link == 1)
+            rx->pend_frag_fn = 0;
+        if (dmo_repeated(rx) && rx->frag.active) {
+            /* the other link's copy of this fragment, or none yet */
+            if (rx->link == 1 && rx->frag.started &&
+                rx->frag.done_fn == rx->t.fn)
+                return;
+            if (!ok) {
+                rx->frag.miss = true;
+                return;
+            }
+        }
         dmo_mac_dnb(rx, DMO_SCH_F, rx->blk[0], 268, ok);
         return;
     }
@@ -284,8 +312,10 @@ static void locked_slot(struct tetra_dmo_rx *rx)
             process_dnb(rx, rx->slot_start, kind == 0);
     }
     /* A master link traffic slot without the repeater's copy */
-    if (rx->t.tn == 4)
+    if (rx->t.tn == 4) {
         dmo_traffic_flush(rx);
+        dmo_frag_frame_end(rx);
+    }
 }
 
 /* True if a burst starting at s does not fit the current slot timing. */

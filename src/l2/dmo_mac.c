@@ -49,29 +49,36 @@ static bool parse_addr(struct bitrd *b, struct tetra_dmo_hdr *h,
     return !b->err;
 }
 
-/* True if both fragment contexts hold the same message. */
-static bool same_msg(const struct tetra_dmo_frag *a,
-                     const struct tetra_dmo_frag *b)
-{
-    return a->active && b->active && a->hdr.msg_type == b->hdr.msg_type &&
-           a->hdr.src == b->hdr.src && a->hdr.dst == b->hdr.dst;
-}
-
 void dmo_frag_abort(struct tetra_dmo_rx *rx)
 {
     struct tetra_dmo_frag *f = dmo_frag(rx);
-    bool other = same_msg(f, &rx->frag[!rx->link]);
 
     if (!f->active)
         return;
     f->active = false;
-    /*
-     * EN 300 396-3 8.5.4.2 case 2: report incomplete short data, unless the
-     * other link may still deliver it
-     */
-    if (!other &&
-        (f->hdr.msg_type == DM_SDS_DATA || f->hdr.msg_type == DM_SDS_UDATA))
+    /* EN 300 396-3 8.5.4.2 case 2: report incomplete short data */
+    if (f->hdr.msg_type == DM_SDS_DATA || f->hdr.msg_type == DM_SDS_UDATA)
         dmo_l3(rx, &f->hdr, f->buf, 0, f->nbits, false);
+}
+
+/*
+ * End of a frame: the fragments come one per frame (not in frame 18), so
+ * one that did not decode, on either link, is lost and the message with it.
+ */
+void dmo_frag_frame_end(struct tetra_dmo_rx *rx)
+{
+    struct tetra_dmo_frag *f = dmo_frag(rx);
+    bool miss = f->miss;
+
+    f->miss = false;
+    if (!f->active || rx->t.fn == 18 || !f->hdr.nfrag)
+        return;
+    if (f->started && f->done_fn == rx->t.fn)
+        return;
+    if (f->idle < 0xff)
+        f->idle++;
+    if (miss || f->started)
+        dmo_frag_abort(rx);
 }
 
 static void frag_start(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
@@ -83,8 +90,10 @@ static void frag_start(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
         return;
     f->active = true;
     f->started = false;
+    f->miss = false;
+    f->count = 0;
+    f->idle = 0;
     f->hdr = *h;
-    f->remaining = h->nfrag;
     f->dcc = tetra_dmo_colour_code(h->ckey, h->src);
     bits_copy(f->buf, 0, buf, s, e - s);
     f->nbits = (uint16_t)(e - s);
@@ -102,6 +111,10 @@ static bool frag_append(struct tetra_dmo_rx *rx, const uint8_t *buf, unsigned s,
     bits_copy(f->buf, f->nbits, buf, s, e - s);
     f->nbits = (uint16_t)(f->nbits + (e - s));
     f->started = true;
+    f->miss = false;
+    f->count++;
+    f->done_fn = rx->t.fn;
+    f->idle = 0;
     return true;
 }
 
@@ -252,8 +265,9 @@ void dmo_mac_sync(struct tetra_dmo_rx *rx, const uint8_t *pdu)
         struct tetra_dmo_frag *f = dmo_frag(rx);
 
         /* Repetitions of the heading DMAC-SYNC are ignored. */
-        if (f->active && !f->started && f->hdr.src == h.src &&
-            f->hdr.dst == h.dst && f->hdr.msg_type == h.msg_type) {
+        if (f->active && (!f->started || dmo_repeated(rx)) &&
+            f->hdr.src == h.src && f->hdr.dst == h.dst &&
+            f->hdr.msg_type == h.msg_type) {
             f->hdr.frame_countdown = h.frame_countdown;
             return;
         }
@@ -313,6 +327,7 @@ static int mac_data(struct tetra_dmo_rx *rx, enum dmo_lchan ch,
         frag_start(rx, &h, blk, msg_start, end);
         dmo_frag(rx)->dcc = rx->dcc;
         dmo_frag(rx)->started = true;
+        dmo_frag(rx)->hdr.nfrag = 0;
         return flags;
     }
     dmo_l3(rx, &h, blk, msg_start, end, true);
@@ -333,10 +348,12 @@ static void mac_frag_end(struct tetra_dmo_rx *rx, const uint8_t *blk,
     if (!frag_append(rx, blk, 4, end))
         return;
     if (end_pdu) {
+        if (f->hdr.nfrag && f->count != f->hdr.nfrag) {
+            dmo_frag_abort(rx); /* some were not even noticed */
+            return;
+        }
         f->active = false;
         dmo_l3(rx, &f->hdr, f->buf, 0, f->nbits, true);
-    } else if (f->remaining) {
-        f->remaining--;
     }
 }
 

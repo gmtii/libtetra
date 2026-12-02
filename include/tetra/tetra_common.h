@@ -217,12 +217,14 @@ enum tetra_call_what {
     TETRA_CALL_INFO,         /**< Talking party identification update. */
     TETRA_CALL_RELEASE,      /**< Call released or lost. */
     TETRA_CALL_ALERT,        /**< TMO: called party is being alerted. */
-    TETRA_CALL_PROCEEDING,   /**< TMO: call set-up is proceeding. */
+    TETRA_CALL_PROCEEDING,   /**< Call set-up is proceeding (DMO: asked of a
+                                gateway). */
     TETRA_CALL_TX_WAIT,      /**< TMO: transmission halted, wait. */
     TETRA_CALL_TX_INTERRUPT, /**< TMO: transmission given to another. */
     TETRA_CALL_TX_CONTINUE,  /**< TMO: halted transmission may resume. */
     TETRA_CALL_RESTORE,      /**< TMO: call restored after a cell change. */
-    TETRA_CALL_TX_DEMAND,    /**< TMO uplink: a party asks to transmit. */
+    TETRA_CALL_TX_DEMAND,    /**< A party asks to transmit (TMO uplink,
+                                DMO through a gateway). */
 };
 
 /** TMO call status (EN 300 392-2 table 14.47), tetra_call.status. */

@@ -9,7 +9,8 @@ TETRA library focused on 32-bit MCUs.
   MS-MS, and calls through a repeater (DM-REP, type 1A or 1B) or a gateway
   (DM-GATE, DM-REP/GATE), with their presence signals. On a single-carrier
   repeater each traffic slot comes twice, from the master and repeated by
-  the repeater: the better copy is reported, once.
+  the repeater: the better copy is reported, once. Requests to a gateway
+  and its release of a call are reported as call events.
 - **TMO downlink** (EN 300 392-2, pi/4-DQPSK): synchronisation, SYSINFO,
   AACH, MAC (association, fragmentation), LLC, MLE (neighbour cells,
   network time), MM (registration, group attachment), CMCE calls, traffic,

@@ -300,6 +300,9 @@ TEST_CASE("DMO receiver takes the copy that survived", "[dmo]")
     REQUIRE(c.calls[3].what == TETRA_CALL_RELEASE);
     REQUIRE(c.sds.size() >= 1);
     REQUIRE(c.sds[0].status == SCN_STATUS);
+    /* the fragments, taken from whichever link brought each */
+    REQUIRE(c.texts.size() == 1);
+    REQUIRE(c.texts[0] == SCN_TEXT);
 }
 
 TEST_CASE("DMO receiver through a gateway without MNI", "[dmo]")
@@ -478,4 +481,72 @@ TEST_CASE("DMO receiver does not hold its lock on a TMO downlink", "[dmo]")
         tetra_dmo_push_bits(&dmo, slot, 510);
     }
     REQUIRE_FALSE(tetra_dmo_locked(&dmo));
+}
+
+TEST_CASE("DMO receiver reports gateway messages", "[dmo]")
+{
+    static capture c;
+    struct dmo_scn s;
+    struct tetra_rx_config k = promisc();
+    std::vector<slot_rec> v;
+    /* DM-GSETUP: speech, priority 2, group call to 0x123456 */
+    uint8_t l3[16] = {};
+    const struct {
+        uint32_t v;
+        unsigned n;
+    } gsetup[] = { { 0, 5 }, { 0, 4 },         { 0, 4 }, { 2, 2 },
+                   { 0, 1 }, { 1, 1 },         { 0, 2 }, { 5, 4 },
+                   { 0, 1 }, { 0x123456, 24 }, { 0, 4 }, { 0, 1 } };
+    unsigned pos = 0;
+
+    for (auto &e : gsetup)
+        for (unsigned i = e.n; i--; pos++)
+            l3[pos / 8] |= (e.v >> i & 1) << (7 - pos % 8);
+    struct scn_msg m = { 25, 0, false, l3, pos };
+
+    scn_init(&s, rec_slot, &v, 7);
+    s.comm = 2;
+    s.relay = 0x155;
+    s.src = 2002;
+    s.no_dst = true;
+    scn_dsb(&s, &m);
+    scn_idle(&s);
+    /* DM-GACK at once, then DM-GRELEASE: the same type and addresses */
+    uint8_t ack[2] = { 2 << 3, 0 }, rel[2] = { 3 << 3 | 4, 0 };
+    uint8_t setup[16];
+    struct scn_msg st = { 8, 0, false, setup, 0 };
+
+    st.l3_bits = scn_l3_setup(setup, true, 1);
+    s.from_gateway = true;
+    s.no_dst = false;
+    s.no_src = true;
+    m.l3 = ack;
+    m.l3_bits = 16;
+    scn_dsb(&s, &m);
+    scn_idle(&s);
+    s.no_src = false;
+    scn_dsb(&s, &st);
+    s.no_src = true;
+    scn_idle(&s);
+    m.l3 = rel;
+    m.l3_bits = 9;
+    scn_dsb(&s, &m);
+    for (unsigned i = 0; i < 4; i++)
+        scn_idle(&s);
+
+    k.cb = on_event;
+    k.user = &c;
+    tetra_dmo_init(&c.rx, &k);
+    for (auto &sl : v)
+        tetra_dmo_push_bits(&c.rx, sl.bits.data(), 510);
+    REQUIRE(c.calls.size() == 3);
+    REQUIRE(c.calls[0].what == TETRA_CALL_PROCEEDING);
+    REQUIRE(c.calls[0].src_ssi == 2002);
+    REQUIRE(c.calls[0].dst_ssi == 0x123456);
+    REQUIRE(c.calls[0].group);
+    REQUIRE(c.calls[0].priority == 2);
+    REQUIRE(c.calls[1].what == TETRA_CALL_SETUP);
+    REQUIRE(c.calls[2].what == TETRA_CALL_RELEASE);
+    REQUIRE(c.calls[2].cause == 8);
+    REQUIRE(c.chan.back() == TETRA_DMO_FREE);
 }

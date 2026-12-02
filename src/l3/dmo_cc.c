@@ -80,9 +80,7 @@ static void end_call(struct tetra_dmo_rx *rx, uint8_t cause)
 
 void dmo_lost(struct tetra_dmo_rx *rx)
 {
-    for (rx->link = 0; rx->link < 2; rx->link++)
-        dmo_frag_abort(rx);
-    rx->link = 0;
+    dmo_frag_abort(rx);
     rx->pend.valid = false;
     end_call(rx, CAUSE_LOST);
     rx->have_dcc = false;
@@ -119,19 +117,20 @@ static void emit_pdu(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
  * repeater, the copy of a slot 3 message comes in the next frame, so the
  * window is one frame longer.
  */
-static bool is_duplicate(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
+static bool is_duplicate(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
+                         uint8_t key)
 {
     uint8_t frames = (uint8_t)(h->frame_countdown + 1 + dmo_repeated(rx));
 
-    if (rx->last.valid && rx->last.msg_type == h->msg_type &&
-        rx->last.src == h->src && rx->last.dst == h->dst) {
+    if (rx->last.valid && rx->last.msg_type == key && rx->last.src == h->src &&
+        rx->last.dst == h->dst) {
         /* a repeater's copies may extend the repetitions */
         if (rx->last.frames_left < frames)
             rx->last.frames_left = frames;
         return true;
     }
     rx->last.valid = true;
-    rx->last.msg_type = h->msg_type;
+    rx->last.msg_type = key;
     rx->last.src = h->src;
     rx->last.dst = h->dst;
     rx->last.frames_left = frames;
@@ -144,7 +143,8 @@ static bool is_duplicate(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
  * nothing, and a late one (a slot 3 message comes in the next frame) would
  * undo what the master said since.
  */
-static bool is_copy(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
+static bool is_copy(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
+                    uint8_t key)
 {
     uint8_t slot = (uint8_t)((rx->t.fn - 1) * 4 + (rx->t.tn - 1));
 
@@ -153,7 +153,7 @@ static bool is_copy(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
     if (rx->link == 0) {
         rx->orig[slot % 4].valid = true;
         rx->orig[slot % 4].slot = slot;
-        rx->orig[slot % 4].msg_type = h->msg_type;
+        rx->orig[slot % 4].msg_type = key;
         rx->orig[slot % 4].src = h->src;
         rx->orig[slot % 4].dst = h->dst;
         return false;
@@ -162,8 +162,8 @@ static bool is_copy(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
     uint8_t s0 = (uint8_t)((slot + 72 - 3) % 72);
 
     return rx->orig[s0 % 4].valid && rx->orig[s0 % 4].slot == s0 &&
-           rx->orig[s0 % 4].msg_type == h->msg_type &&
-           rx->orig[s0 % 4].src == h->src && rx->orig[s0 % 4].dst == h->dst;
+           rx->orig[s0 % 4].msg_type == key && rx->orig[s0 % 4].src == h->src &&
+           rx->orig[s0 % 4].dst == h->dst;
 }
 
 /* Elements of DM-SETUP, DM-CONNECT ACK and DM-OCCUPIED (tables 31-36). */
@@ -289,6 +289,61 @@ static void dm_info(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     emit_call(rx, TETRA_CALL_INFO, 0);
 }
 
+/*
+ * Gateway-specific messages (EN 300 396-5 clause 14.5) that tell about a
+ * call. Calls are then set up with DM-SETUP, as without a gateway.
+ * Returns false for the others.
+ */
+static bool gateway(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
+                    struct bitrd *b)
+{
+    struct tetra_event ev;
+    struct tetra_call *k = &ev.u.call;
+    unsigned subtype = br_get(b, 5);
+
+    if (h->aie != 0 || b->err)
+        return false;
+    if (subtype == DM_GRELEASE) {
+        unsigned cause = br_get(b, 4);
+
+        end_call(rx, (uint8_t)cause);
+        set_chan(rx, TETRA_DMO_FREE, 0, 0);
+        return true;
+    }
+    if (subtype != DM_GSETUP && subtype != DM_GTX_REQUEST)
+        return false;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.type = TETRA_EV_CALL;
+    k->carrier = 0xffff;
+    k->status = TETRA_CALL_ST_NONE;
+    k->src_ssi = h->src;
+    k->mni = h->mni;
+    k->comm = (enum tetra_dmo_comm)rx->comm;
+    k->relay_addr = rx->relay;
+    if (subtype == DM_GTX_REQUEST)
+        br_skip(b, 1 + 3);
+    k->circuit_type = (uint8_t)br_get(b, 4);
+    br_skip(b, 4);
+    k->priority = (uint8_t)br_get(b, 2);
+    k->encrypted = br_get(b, 1);
+    k->group = br_get(b, 1);
+    if (subtype == DM_GSETUP) {
+        k->what = TETRA_CALL_PROCEEDING;
+        br_skip(b, 2 + 4 + 1); /* request label, address type flag */
+        k->dst_ssi = br_get(b, 24);
+    } else {
+        k->what = TETRA_CALL_TX_DEMAND;
+        k->dst_ssi = rx->call_dst;
+    }
+    if (b->err)
+        return false;
+    k->addressed = dmo_addressed(rx, k->dst_ssi);
+    if (k->addressed || rx->cfg.promiscuous)
+        dmo_emit(rx, &ev);
+    return true;
+}
+
 static void sds(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
                 struct bitrd *b, bool complete)
 {
@@ -363,13 +418,22 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     struct bitrd b;
 
     br_init(&b, buf, start + 5, end);
+
+    /* Message as compared with others: gateway messages share a type */
+    uint8_t key = h->msg_type;
+
+    if (key == DM_GATEWAY) {
+        struct bitrd g = b;
+
+        key = (uint8_t)(32 + br_get(&g, 5));
+    }
     rx->frames_idle = 0;
 
-    if (is_copy(rx, h))
+    if (is_copy(rx, h, key))
         return;
 
     /* the rest of a message the other link already delivered whole */
-    if (!complete && rx->last.valid && rx->last.msg_type == h->msg_type &&
+    if (!complete && rx->last.valid && rx->last.msg_type == key &&
         rx->last.src == h->src && rx->last.dst == h->dst)
         return;
 
@@ -379,7 +443,7 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     case DM_SDS_OCCUPIED:
         break; /* periodic, handled idempotently */
     default:
-        if (complete && is_duplicate(rx, h))
+        if (complete && is_duplicate(rx, h, key))
             return;
         break;
     }
@@ -417,6 +481,10 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     case DM_SDS_OCCUPIED:
         if (rx->chan != TETRA_DMO_OCCUPIED)
             set_chan(rx, TETRA_DMO_SDS_OCCUPIED, h->src, h->mni);
+        break;
+    case DM_GATEWAY:
+        if (complete && !gateway(rx, h, &b))
+            emit_pdu(rx, h, buf, start, end);
         break;
     case DM_INFO:
         dm_info(rx, h, &b);
