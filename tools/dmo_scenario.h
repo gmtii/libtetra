@@ -75,7 +75,8 @@ void scn_stch(struct dmo_scn *s, const struct scn_msg *m1,
  * DSB with a DPRES-SYNC presence signal of a repeater (comm 1) or gateway
  * (comm 2, 3), reporting channel state 0..3.
  */
-void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq);
+void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq,
+               uint8_t frame_countdown);
 
 /* Deterministic pseudo random traffic content for frame fn. */
 void scn_tch_pattern(uint8_t tch[432], unsigned seed);

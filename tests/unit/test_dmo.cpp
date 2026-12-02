@@ -335,11 +335,11 @@ TEST_CASE("DMO receiver reports and locks on a presence signal", "[dmo]")
         scn_idle(&s);
     /* slave link slot 3 of frame 5: the master link's slot 2 of frame 6 */
     scn_goto(&s, 5, 3);
-    scn_dpres(&s, 0, true);
+    scn_dpres(&s, 0, true, 0);
     for (unsigned i = 0; i < 80; i++)
         scn_idle(&s);
     scn_goto(&s, 5, 3);
-    scn_dpres(&s, 0, true);
+    scn_dpres(&s, 0, true, 0);
     for (unsigned i = 0; i < 8; i++)
         scn_idle(&s);
 

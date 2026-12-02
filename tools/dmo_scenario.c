@@ -187,7 +187,8 @@ static uint32_t dcc(const struct dmo_scn *s)
     return tetra_scramb_init(tetra_dmo_colour_code(key, s->src));
 }
 
-void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq)
+void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq,
+               uint8_t frame_countdown)
 {
     uint8_t pdu[24];
     unsigned pos = 0;
@@ -214,6 +215,8 @@ void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq)
     bw_put(pdu, &pos, s->tn - 1u, 2);
     bw_put(pdu, &pos, s->fn, 5);
     bw_put(pdu, &pos, 4, 3); /* power class */
+    bw_put(pdu, &pos, 0, 2);
+    bw_put(pdu, &pos, frame_countdown, 2);
     pos = 60;
     /* SCH/H */
     bw_put(pdu, &pos, s->relay, 10);

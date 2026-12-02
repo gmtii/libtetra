@@ -3,12 +3,15 @@
 /*
  * Synthetic DMO channel with speech calls, for receiver tests: a group call
  * from one DM-MS, a changeover to a second DM-MS, the reservation running
- * out, and the channel free again. Direct MS-MS, or relayed:
+ * out, a fragmented text message, and the channel free again. Direct MS-MS, or
+ * relayed:
  *
  *   direct   the two DM-MSs only
- *   rep1a    type 1A DM-REP: each burst of the master link (slots 1 and 3)
- *            is repeated on the slave link three slots later, on the same
- *            carrier; the repeater's presence signal on the free channel
+ *   rep1a    type 1A DM-REP: the master link, and the repeater's slave link
+ *            three slots behind it on the same carrier (EN 300 396-4 clause
+ *            9.5.1.1: set-ups and text messages are sent again in all slots
+ *            of 2 frames after the master's, anything else once); the
+ *            repeater's presence signal on the free channel
  *   rep1b    type 1B DM-REP, downlink carrier: the slave link only
  *   gate     DM-GATE: the first talker is the gateway (a TMO caller), with
  *            pseudo SSIs, so there is no MNI; its presence signal
@@ -45,6 +48,7 @@
 #define BURST_SYM 17  /* first burst symbol in the slot */
 #define BURST_LEN 235 /* 470 bits */
 #define RAMP 4.0      /* power ramp, symbols */
+#define DN_REP 2      /* DN232, DN233, DN253, DN263: frames */
 
 /* Transmitters */
 enum tx { TX_NONE = 0, TX_A, TX_B, TX_REP, TX_GATE, TX_COUNT };
@@ -181,16 +185,90 @@ static unsigned frames_sent(const struct rec *r)
     return (unsigned)(r->n / 4);
 }
 
-/* Message in DSBs in slots 1 and 3 of a number of frames. */
-static void dsb_frames(struct dmo_scn *s, struct scn_msg *m, unsigned frames)
+/* One DSB of a set-up; nfrag > 0: heading a fragmented message. */
+static unsigned setup_dsb(struct dmo_scn *s, struct scn_msg *m, unsigned nfrag)
 {
+    if (nfrag)
+        return scn_dsb_frag(s, m, (uint8_t)nfrag);
+    scn_dsb(s, m);
+    return 0;
+}
+
+/*
+ * Set-up of a call or text message through a repeater, as sent on this link.
+ * Master: all slots of the frames, not slot 4 of the last; then it waits for
+ * the repeater (EN 300 396-4 clauses 8.4.5.1 and 8.6.3.1.1). Slave: all slots
+ * of DN_REP frames, the first with the number of the master's last.
+ */
+static unsigned setup_repeated(struct dmo_scn *s, struct scn_msg *m,
+                               unsigned nfrag, unsigned frames)
+{
+    unsigned used = 0;
+
+    to_slot(s, 1);
+    /* the master's last frame is not frame 2 or 3 */
+    while ((s->fn + frames - 2) % 18 + 1 == 2 ||
+           (s->fn + frames - 2) % 18 + 1 == 3)
+        for (unsigned i = 0; i < 4; i++)
+            scn_idle(s);
+    for (unsigned f = 0; f < frames + DN_REP; f++) {
+        bool master = !s->slave_link && f < frames;
+        bool slave =
+            s->slave_link && f + 1 >= frames && f + 1 < frames + DN_REP;
+
+        m->frame_countdown =
+            (uint8_t)(master ? frames - 1 - f : frames + DN_REP - 2 - f);
+        for (unsigned tn = 1; tn <= 4; tn++) {
+            if (slave || (master && (tn < 4 || f + 1 < frames)))
+                used = setup_dsb(s, m, nfrag);
+            else
+                scn_idle(s);
+        }
+    }
+    return used;
+}
+
+/* Set-up message in DSBs: direct, slots 1 and 3 of a number of frames. */
+static unsigned set_up(struct dmo_scn *s, struct scn_msg *m, unsigned nfrag,
+                       unsigned frames)
+{
+    unsigned used = 0;
+
+    if (s->comm & 1)
+        return setup_repeated(s, m, nfrag, frames);
     for (unsigned f = 0; f < frames; f++) {
-        m->frame_countdown = (uint8_t)(frames - 1 - f > 3 ? 3 : frames - 1 - f);
+        m->frame_countdown = (uint8_t)(frames - 1 - f);
         to_slot(s, 1);
-        scn_dsb(s, m);
+        used = setup_dsb(s, m, nfrag);
         scn_idle(s);
-        scn_dsb(s, m);
+        setup_dsb(s, m, nfrag);
         scn_idle(s);
+    }
+    return used;
+}
+
+/* Text message, fragmented: DSBs, then SCH/F slots. */
+static void text(struct dmo_scn *s)
+{
+    static uint8_t l3[256];
+    struct scn_msg m = { 22, 0, false, l3, 0 }; /* DM-SDS UDATA */
+    unsigned nfrag, off;
+
+    memset(l3, 0, sizeof(l3));
+    m.l3_bits = scn_l3_sds_text(l3,
+                                "DMO text through tetra_dmo_gen, long enough "
+                                "to need more than one fragment.",
+                                true);
+    /* what fits in the DMAC-SYNC */
+    off = 184 - (60 + 10 + 1 + 1 + 4 + 2 + 2 + 24 + 2 + 24 +
+                 (s->comm < 2 || !s->pseudo ? 24 : 0) + 5);
+    nfrag = (m.l3_bits - off + 263) / 264;
+    off = set_up(s, &m, nfrag, 2);
+    for (unsigned f = 0; f < nfrag; f++) {
+        to_slot(s, 1);
+        while (s->fn == 18)
+            scn_idle(s);
+        off += scn_schf_frag(s, &m, off, f == nfrag - 1);
     }
 }
 
@@ -273,7 +351,7 @@ static void run_flow(struct dmo_scn *s, struct rec *r, struct flow *fl)
     r->tx = fl->tx1;
     s->src = fl->src1;
     s->from_gateway = fl->from_gw1;
-    dsb_frames(s, &setup, 2);
+    set_up(s, &setup, 0, 2);
     talk(s, fl, fl->talk1);
     ceased(s);
     reserve(s, 9, 8); /* the reservation goes on: changeover */
@@ -282,19 +360,29 @@ static void run_flow(struct dmo_scn *s, struct rec *r, struct flow *fl)
     r->tx = fl->tx2;
     s->src = fl->src2;
     s->from_gateway = false;
-    dsb_frames(s, &setup, 2);
+    set_up(s, &setup, 0, 2);
     talk(s, fl, fl->talk2);
     ceased(s);
     reserve(s, 2, 0);
 
+    /* on the free channel: the second DM-MS writes to the first */
+    for (unsigned i = 0; i < 16; i++)
+        scn_idle(s);
+    s->dst = 2002;
+    text(s);
+
     r->tx = TX_NONE;
     while (frames_sent(r) < fl->frames)
         scn_idle(s);
+    if (frames_sent(r) > fl->frames) {
+        fprintf(stderr, "too few multiframes for the call\n");
+        exit(1);
+    }
 }
 
 /* A presence signal in slot index k, with slave link numbering if asked. */
 static void presence(struct slot *out, size_t k, const struct dmo_scn *proto,
-                     uint8_t tx, bool slave)
+                     uint8_t tx, bool slave, uint8_t countdown)
 {
     struct rec r = { 0 };
     struct dmo_scn s = *proto;
@@ -306,7 +394,7 @@ static void presence(struct slot *out, size_t k, const struct dmo_scn *proto,
     s.fn = (uint8_t)(idx / 4 + 1);
     s.slave_link = slave;
     r.tx = tx;
-    scn_dpres(&s, 0, false);
+    scn_dpres(&s, 0, false, countdown);
     out[k] = r.v[0];
     free(r.v);
 }
@@ -383,7 +471,7 @@ static void usage(const char *name)
             "          [-a address] [-t tx=hz,symbols,level] [-b bits.out] "
             "out.cs16\n"
             "  -m  direct (default), rep1a, rep1b, gate, repgate\n"
-            "  -n  multiframes (default 20, at least 12)\n"
+            "  -n  multiframes (default 20, at least 16)\n"
             "  -r  output sample rate (default 250000)\n"
             "  -s  speech frames, ETSI serial format (tetra_rx -s)\n"
             "  -a  repeater / gateway address, 10 bits (default 677)\n"
@@ -453,7 +541,7 @@ int main(int argc, char **argv)
             usage(argv[0]);
         }
     }
-    if (optind + 1 != argc || mf < 12 || relay > 1023)
+    if (optind + 1 != argc || mf < 16 || relay > 1023)
         usage(argv[0]);
 
     const long mf_sym = 18L * 4 * SLOT_SYMBOLS;
@@ -536,22 +624,28 @@ int main(int argc, char **argv)
         }
     }
     if (mode != M_DIRECT) {
-        /* presence on the free channel, slot 3 of frames 4 and 13 */
+        /*
+         * Presence on the free channel from frames 4 and 13: repeaters in
+         * all slots of the frames, gateways in slots 1 and 3
+         */
         uint8_t ptx = mode == M_GATE ? TX_GATE : TX_REP;
         bool slave_numbering = links;
 
         for (size_t k = 0; k < n_slots; k++) {
-            size_t f = k / 4 % 18 + 1, tn = k % 4 + 1;
+            size_t idx = slave_numbering ? (k + 72 - 3) % 72 : k % 72;
             bool free = true;
 
-            if (tn != 3 || (f != 4 && f != 13))
+            if ((idx != 3 * 4 && idx != 12 * 4) || k + 4 * DN_REP > n_slots)
                 continue;
             /* only with a free channel around it */
-            for (size_t j = k >= 8 ? k - 8 : 0; j < k + 8 && j < n_slots; j++)
+            for (size_t j = k >= 8 ? k - 8 : 0;
+                 j < k + 8 + 4 * DN_REP && j < n_slots; j++)
                 if (ch[j].tx != TX_NONE)
                     free = false;
-            if (free)
-                presence(ch, k, &proto, ptx, slave_numbering);
+            for (size_t j = 0; free && j < 4 * DN_REP; j++)
+                if (slave_numbering || j % 2 == 0)
+                    presence(ch, k + j, &proto, ptx, slave_numbering,
+                             (uint8_t)(DN_REP - 1 - j / 4));
         }
     }
 
