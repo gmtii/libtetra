@@ -40,6 +40,12 @@ enum dmo_msg {
     DM_SDS_ACK = 24,
 };
 
+/*
+ * Frames a repeater link stays assumed after its last SYNC PDU: long
+ * enough to bridge the DM-OCCUPIED period (frames 6, 12, 18) with losses.
+ */
+#define DMO_REP_HOLD_FRAMES 40
+
 /* Flag returned by dmo_mac_dnb(): the second half slot is stolen. */
 #define DMO_MAC_HALF2_STOLEN 1
 
@@ -49,11 +55,19 @@ int dmo_mac_dnb(struct tetra_dmo_rx *rx, enum dmo_lchan ch, const uint8_t *blk,
                 unsigned nbits, bool crc_ok);
 void dmo_frag_abort(struct tetra_dmo_rx *rx);
 
+/* Fragment reassembly of the link of the burst being decoded. */
+static inline struct tetra_dmo_frag *dmo_frag(struct tetra_dmo_rx *rx)
+{
+    return &rx->frag[rx->link];
+}
+
 /* Layer 3 (src/l3/dmo_cc.c). buf[start] is the message type. */
 void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
             const uint8_t *buf, unsigned start, unsigned end, bool complete);
 void dmo_traffic(struct tetra_dmo_rx *rx, enum tetra_half h1,
                  enum tetra_half h2);
+void dmo_traffic_flush(struct tetra_dmo_rx *rx);
+bool dmo_repeated(const struct tetra_dmo_rx *rx);
 void dmo_frame_tick(struct tetra_dmo_rx *rx);
 void dmo_lost(struct tetra_dmo_rx *rx);
 

@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <tetra/tetra_common.h>
+#include <tetra/tetra_speech.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +26,10 @@ extern "C" {
 /* Layer 2 header of a DMAC-SYNC or DMAC-DATA PDU. */
 struct tetra_dmo_hdr {
     uint8_t comm_type;
+    bool master_link;  /* repeater operation: sent on the master link */
+    bool from_gateway; /* gateway generated message */
+    uint16_t relay;    /* repeater or gateway address */
+    uint32_t ckey;     /* colour code key: MNI, or the gateway address */
     uint8_t aie;
     uint8_t frame_countdown;
     uint8_t dst_type;
@@ -58,6 +63,25 @@ struct tetra_dmo_rx {
     uint32_t cand_start;
     struct tetra_time t;
 
+    /* relay: communication type and address of the current transaction */
+    uint8_t comm;
+    uint16_t relay;
+    bool from_gateway;
+    uint16_t rep_frames; /* frames since a repeater link was heard */
+    uint8_t chan_comm;   /* relay last reported with the channel state */
+    uint16_t chan_relay;
+    int burst_corr;  /* training sequence correlation of the burst */
+    uint8_t link_fn; /* frame number on the link of the last PDU */
+
+    /* messages of the master link in the last slots, by slot index */
+    struct {
+        bool valid;
+        uint8_t slot; /* 0..71, master link numbering */
+        uint8_t msg_type;
+        uint32_t src;
+        uint32_t dst;
+    } orig[4];
+
     /* channel and call state */
     enum tetra_dmo_chan_state chan;
     uint32_t master_ssi;
@@ -88,7 +112,26 @@ struct tetra_dmo_rx {
     uint8_t blk[2][34];
     uint8_t sync_pdu[24]; /* SCH/S + SCH/H, 184 bits */
     int8_t tch[TETRA_TCH_BITS];
-    struct tetra_dmo_frag frag;
+    /*
+     * Fragmented messages, reassembled per link: through a repeater the
+     * master link and the slave link each carry the whole message.
+     */
+    struct tetra_dmo_frag frag[2];
+    uint8_t link; /* link of the burst being decoded: 0 master, 1 slave */
+
+    /*
+     * Through a single-frequency repeater, each traffic slot is heard twice:
+     * from the master in slot 1, repeated on the slave link 3 slots later.
+     * The first copy waits here and the better one is reported.
+     */
+    struct {
+        bool valid;
+        uint8_t fn;
+        enum tetra_half half[2];
+        int score;
+    } pend;
+    int8_t pend_tch[TETRA_TCH_BITS];
+    struct tetra_speech_ws sws;
 };
 
 /**

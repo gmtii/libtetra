@@ -24,6 +24,9 @@ struct capture {
     std::vector<std::string> texts;
     std::vector<traffic_rec> traffic;
     std::vector<enum tetra_dmo_chan_state> chan;
+    std::vector<struct tetra_channel> chan_ev;
+    std::vector<struct tetra_presence> presence;
+    std::vector<struct tetra_time> presence_time;
     unsigned locks = 0;
     unsigned shift = 0; /* extra noise bits injected once */
     bool shifted = false;
@@ -43,6 +46,11 @@ void on_event(void *user, const struct tetra_event *ev)
         break;
     case TETRA_EV_CHANNEL:
         c->chan.push_back(ev->u.channel.state);
+        c->chan_ev.push_back(ev->u.channel);
+        break;
+    case TETRA_EV_PRESENCE:
+        c->presence.push_back(ev->u.presence);
+        c->presence_time.push_back(ev->time);
         break;
     case TETRA_EV_SDS: {
         struct tetra_sds_text t;
@@ -108,11 +116,9 @@ struct tetra_rx_config promisc()
 
 } // namespace
 
-TEST_CASE("DMO receiver decodes the reference scenario", "[dmo]")
+/* What the reference scenario must give, however it was relayed. */
+void check_reference(const capture &c, unsigned sent)
 {
-    static capture c;
-    unsigned sent = run(c, promisc());
-
     REQUIRE(c.locks == 1);
 
     /* call control */
@@ -136,7 +142,7 @@ TEST_CASE("DMO receiver decodes the reference scenario", "[dmo]")
     REQUIRE(c.chan[2] == TETRA_DMO_FREE);
     REQUIRE(c.chan[3] == TETRA_DMO_SDS_OCCUPIED);
 
-    /* traffic: every slot, content intact */
+    /* traffic: every slot once, content intact */
     REQUIRE(c.traffic.size() == sent);
     unsigned stolen = 0;
 
@@ -167,6 +173,194 @@ TEST_CASE("DMO receiver decodes the reference scenario", "[dmo]")
     REQUIRE(c.sds[1].fcs_ok);
     REQUIRE(c.texts.size() == 1);
     REQUIRE(c.texts[0] == SCN_TEXT);
+}
+
+struct slot_rec {
+    std::vector<uint8_t> bits;
+    bool active;
+};
+
+void rec_slot(void *user, const uint8_t bits[510], bool active)
+{
+    auto *v = static_cast<std::vector<slot_rec> *>(user);
+
+    v->push_back({ std::vector<uint8_t>(bits, bits + 510), active });
+}
+
+/* The reference scenario as sent by one transmitter, slot by slot. */
+unsigned record(std::vector<slot_rec> &out, uint8_t comm, bool slave,
+                bool pseudo)
+{
+    struct dmo_scn s;
+
+    scn_init(&s, rec_slot, &out, 0x1234567);
+    s.comm = comm;
+    s.slave_link = slave;
+    s.relay = 0x2a5;
+    s.pseudo = pseudo;
+    return scn_run_reference(&s);
+}
+
+/*
+ * Through a type 1 repeater: the master's transmissions, and the repeater's
+ * copies on the slave link three slots later. drop(t) removes the copy that
+ * is sent in slot t, to model fading on either link.
+ */
+template <typename F>
+unsigned run_repeater(capture &c, bool master, bool slave, F drop)
+{
+    std::vector<slot_rec> m, r;
+    struct tetra_rx_config k = promisc();
+    unsigned sent = record(m, 1, false, false);
+
+    record(r, 1, true, false);
+    k.cb = on_event;
+    k.user = &c;
+    tetra_dmo_init(&c.rx, &k);
+    for (size_t t = 0; t < m.size() + 3; t++) {
+        const slot_rec *in = nullptr;
+
+        if (master && t < m.size() && m[t].active && !drop(t))
+            in = &m[t];
+        else if (slave && t >= 3 && t - 3 < r.size() && r[t - 3].active &&
+                 !drop(t))
+            in = &r[t - 3];
+        if (in) {
+            tetra_dmo_push_bits(&c.rx, in->bits.data(), 510);
+        } else {
+            /* nothing sent: noise */
+            std::vector<uint8_t> noise(510);
+            uint32_t x = 0x9e3779b9u ^ (uint32_t)(t * 2654435761u);
+
+            for (unsigned i = 0; i < 510; i++) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                noise[i] = x & 1;
+            }
+            tetra_dmo_push_bits(&c.rx, noise.data(), 510);
+        }
+    }
+    return sent;
+}
+
+TEST_CASE("DMO receiver decodes the reference scenario", "[dmo]")
+{
+    static capture c;
+    unsigned sent = run(c, promisc());
+
+    check_reference(c, sent);
+    for (auto &ch : c.chan_ev)
+        REQUIRE(ch.comm == TETRA_DMO_DIRECT);
+}
+
+TEST_CASE("DMO receiver through a type 1A repeater", "[dmo]")
+{
+    static capture c;
+    unsigned sent = run_repeater(c, true, true, [](size_t) { return false; });
+
+    /* each traffic slot heard twice, reported once */
+    check_reference(c, sent);
+    for (auto &ch : c.chan_ev) {
+        REQUIRE(ch.comm == TETRA_DMO_REP);
+        REQUIRE(ch.relay_addr == 0x2a5);
+    }
+    REQUIRE(c.calls[0].comm == TETRA_DMO_REP);
+    REQUIRE(c.calls[0].relay_addr == 0x2a5);
+}
+
+TEST_CASE("DMO receiver through a type 1B repeater (slave link only)", "[dmo]")
+{
+    static capture c;
+    unsigned sent = run_repeater(c, false, true, [](size_t) { return false; });
+
+    check_reference(c, sent);
+}
+
+TEST_CASE("DMO receiver takes the copy that survived", "[dmo]")
+{
+    static capture c;
+    /* lose every other copy of a slot 1 / slot 4 pair, alternating links */
+    unsigned sent = run_repeater(c, true, true, [](size_t t) {
+        size_t frame = t / 4, tn = t % 4;
+
+        return (tn == 0 && frame % 2 == 0) || (tn == 3 && frame % 2 == 1);
+    });
+
+    REQUIRE(c.traffic.size() == sent);
+    for (auto &t : c.traffic) {
+        uint8_t ref[432];
+
+        scn_tch_pattern(ref, t.fn);
+        REQUIRE(std::memcmp(t.bits.data() + 216, ref + 216, 216) == 0);
+    }
+    REQUIRE(c.calls.size() == 4);
+    REQUIRE(c.calls[3].what == TETRA_CALL_RELEASE);
+    REQUIRE(c.sds.size() >= 1);
+    REQUIRE(c.sds[0].status == SCN_STATUS);
+}
+
+TEST_CASE("DMO receiver through a gateway without MNI", "[dmo]")
+{
+    static capture c;
+    std::vector<slot_rec> g;
+    struct tetra_rx_config k = promisc();
+    unsigned sent = record(g, 2, false, true);
+
+    k.cb = on_event;
+    k.user = &c;
+    tetra_dmo_init(&c.rx, &k);
+    for (auto &sl : g)
+        tetra_dmo_push_bits(&c.rx, sl.bits.data(), 510);
+    check_reference(c, sent);
+    REQUIRE(c.calls[0].comm == TETRA_DMO_GATE);
+    REQUIRE(c.calls[0].relay_addr == 0x2a5);
+    REQUIRE(c.calls[0].mni == 0);
+}
+
+TEST_CASE("DMO receiver reports and locks on a presence signal", "[dmo]")
+{
+    static capture c;
+    struct dmo_scn s;
+    struct tetra_rx_config k = promisc();
+    std::vector<slot_rec> v;
+
+    scn_init(&s, rec_slot, &v, 99);
+    s.comm = 1;
+    s.slave_link = true;
+    s.relay = 0x155;
+    for (unsigned i = 0; i < 9; i++)
+        scn_idle(&s);
+    /* slave link slot 3 of frame 5: the master link's slot 2 of frame 6 */
+    scn_goto(&s, 5, 3);
+    scn_dpres(&s, 0, true);
+    for (unsigned i = 0; i < 80; i++)
+        scn_idle(&s);
+    scn_goto(&s, 5, 3);
+    scn_dpres(&s, 0, true);
+    for (unsigned i = 0; i < 8; i++)
+        scn_idle(&s);
+
+    k.cb = on_event;
+    k.user = &c;
+    tetra_dmo_init(&c.rx, &k);
+    for (auto &sl : v)
+        tetra_dmo_push_bits(&c.rx, sl.bits.data(), 510);
+    REQUIRE(c.locks == 1);
+    REQUIRE(c.presence.size() == 2);
+    for (size_t i = 0; i < c.presence.size(); i++) {
+        const auto &p = c.presence[i];
+
+        REQUIRE(p.comm == TETRA_DMO_REP);
+        REQUIRE(p.relay_addr == 0x155);
+        REQUIRE(p.mni == ((262u << 14) | 1));
+        REQUIRE(p.state == TETRA_DMO_FREE);
+        REQUIRE_FALSE(p.master_link);
+        REQUIRE(p.two_frequency);
+        REQUIRE(p.uplink_spacing == 21);
+        REQUIRE(c.presence_time[i].fn == 6);
+        REQUIRE(c.presence_time[i].tn == 2);
+    }
 }
 
 TEST_CASE("DMO receiver follows a timing change", "[dmo]")

@@ -22,9 +22,12 @@ static void set_chan(struct tetra_dmo_rx *rx, enum tetra_dmo_chan_state st,
 {
     struct tetra_event ev;
 
-    if (rx->chan == st && rx->master_ssi == master)
+    if (rx->chan == st && rx->master_ssi == master &&
+        rx->chan_comm == rx->comm && rx->chan_relay == rx->relay)
         return;
     rx->chan = st;
+    rx->chan_comm = rx->comm;
+    rx->chan_relay = rx->relay;
     rx->master_ssi = master;
     rx->master_mni = mni;
     memset(&ev, 0, sizeof(ev));
@@ -33,6 +36,8 @@ static void set_chan(struct tetra_dmo_rx *rx, enum tetra_dmo_chan_state st,
     ev.u.channel.master_ssi = master;
     ev.u.channel.mni = mni;
     ev.u.channel.priority = rx->priority;
+    ev.u.channel.comm = (enum tetra_dmo_comm)rx->comm;
+    ev.u.channel.relay_addr = rx->relay;
     dmo_emit(rx, &ev);
 }
 
@@ -58,6 +63,9 @@ static void emit_call(struct tetra_dmo_rx *rx, enum tetra_call_what what,
     k->circuit_type = rx->circuit_type;
     k->cause = cause;
     k->status = TETRA_CALL_ST_NONE;
+    k->comm = (enum tetra_dmo_comm)rx->comm;
+    k->relay_addr = rx->relay;
+    k->from_gateway = rx->from_gateway;
     dmo_emit(rx, &ev);
 }
 
@@ -72,9 +80,15 @@ static void end_call(struct tetra_dmo_rx *rx, uint8_t cause)
 
 void dmo_lost(struct tetra_dmo_rx *rx)
 {
-    dmo_frag_abort(rx);
+    for (rx->link = 0; rx->link < 2; rx->link++)
+        dmo_frag_abort(rx);
+    rx->link = 0;
+    rx->pend.valid = false;
     end_call(rx, CAUSE_LOST);
     rx->have_dcc = false;
+    rx->comm = TETRA_DMO_DIRECT;
+    rx->relay = 0;
+    rx->from_gateway = false;
     set_chan(rx, TETRA_DMO_FREE, 0, 0);
 }
 
@@ -100,18 +114,56 @@ static void emit_pdu(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     dmo_emit(rx, &ev);
 }
 
-/* Duplicate suppression with the frame countdown, 8.5.6.2 a). */
+/*
+ * Duplicate suppression with the frame countdown, 8.5.6.2 a). Through a
+ * repeater, the copy of a slot 3 message comes in the next frame, so the
+ * window is one frame longer.
+ */
 static bool is_duplicate(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
 {
+    uint8_t frames = (uint8_t)(h->frame_countdown + 1 + dmo_repeated(rx));
+
     if (rx->last.valid && rx->last.msg_type == h->msg_type &&
-        rx->last.src == h->src && rx->last.dst == h->dst)
+        rx->last.src == h->src && rx->last.dst == h->dst) {
+        /* a repeater's copies may extend the repetitions */
+        if (rx->last.frames_left < frames)
+            rx->last.frames_left = frames;
         return true;
+    }
     rx->last.valid = true;
     rx->last.msg_type = h->msg_type;
     rx->last.src = h->src;
     rx->last.dst = h->dst;
-    rx->last.frames_left = (uint8_t)(h->frame_countdown + 1);
+    rx->last.frames_left = frames;
     return false;
+}
+
+/*
+ * Through a repeater, a message of the slave link repeats what the master
+ * link carried three slots before. If that was received, the copy brings
+ * nothing, and a late one (a slot 3 message comes in the next frame) would
+ * undo what the master said since.
+ */
+static bool is_copy(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h)
+{
+    uint8_t slot = (uint8_t)((rx->t.fn - 1) * 4 + (rx->t.tn - 1));
+
+    if (!dmo_repeated(rx))
+        return false;
+    if (rx->link == 0) {
+        rx->orig[slot % 4].valid = true;
+        rx->orig[slot % 4].slot = slot;
+        rx->orig[slot % 4].msg_type = h->msg_type;
+        rx->orig[slot % 4].src = h->src;
+        rx->orig[slot % 4].dst = h->dst;
+        return false;
+    }
+
+    uint8_t s0 = (uint8_t)((slot + 72 - 3) % 72);
+
+    return rx->orig[s0 % 4].valid && rx->orig[s0 % 4].slot == s0 &&
+           rx->orig[s0 % 4].msg_type == h->msg_type &&
+           rx->orig[s0 % 4].src == h->src && rx->orig[s0 % 4].dst == h->dst;
 }
 
 /* Elements of DM-SETUP, DM-CONNECT ACK and DM-OCCUPIED (tables 31-36). */
@@ -141,7 +193,7 @@ static void circuit_msg(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
 
     rx->priority = (uint8_t)prio;
     rx->frames_no_occupied = 0;
-    rx->dcc = tetra_dmo_colour_code(h->mni, h->src);
+    rx->dcc = tetra_dmo_colour_code(h->ckey, h->src);
     rx->have_dcc = true;
     set_chan(rx, TETRA_DMO_OCCUPIED, h->src, h->mni);
 
@@ -204,18 +256,21 @@ static void reserved(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     if (b->err)
         return;
     rx->traffic = false;
+    rx->frames_no_occupied = 0;
+    /* frame numbering of the link the message came on */
+    if (remaining == 0 &&
+        (rx->link_fn == 6 || rx->link_fn == 12 || rx->link_fn == 18)) {
+        /* also a repeater's copy of the last one: no new reservation */
+        end_call(rx, CAUSE_RESERVATION_END);
+        set_chan(rx, TETRA_DMO_FREE, 0, 0);
+        return;
+    }
     if (!rx->in_call) {
         /* late entry into a call in reservation */
         rx->in_call = true;
         rx->call_dst = h->dst;
         rx->call_addressed = dmo_addressed(rx, h->dst);
         rx->talker = 0;
-    }
-    rx->frames_no_occupied = 0;
-    if (remaining == 0 && (rx->t.fn == 6 || rx->t.fn == 12 || rx->t.fn == 18)) {
-        end_call(rx, CAUSE_RESERVATION_END);
-        set_chan(rx, TETRA_DMO_FREE, 0, 0);
-        return;
     }
     set_chan(rx, TETRA_DMO_RESERVED, h->src, h->mni);
 }
@@ -310,6 +365,14 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     br_init(&b, buf, start + 5, end);
     rx->frames_idle = 0;
 
+    if (is_copy(rx, h))
+        return;
+
+    /* the rest of a message the other link already delivered whole */
+    if (!complete && rx->last.valid && rx->last.msg_type == h->msg_type &&
+        rx->last.src == h->src && rx->last.dst == h->dst)
+        return;
+
     switch (h->msg_type) {
     case DM_OCCUPIED:
     case DM_RESERVED:
@@ -333,7 +396,7 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
         rx->call_addressed = dmo_addressed(rx, h->dst);
         rx->call_group = false;
         rx->talker = h->src;
-        rx->dcc = tetra_dmo_colour_code(h->mni, h->src);
+        rx->dcc = tetra_dmo_colour_code(h->ckey, h->src);
         rx->have_dcc = true;
         set_chan(rx, TETRA_DMO_OCCUPIED, h->src, h->mni);
         emit_call(rx, TETRA_CALL_SETUP, 0);
@@ -368,26 +431,96 @@ void dmo_l3(struct tetra_dmo_rx *rx, const struct tetra_dmo_hdr *h,
     }
 }
 
-void dmo_traffic(struct tetra_dmo_rx *rx, enum tetra_half h1,
-                 enum tetra_half h2)
+static void emit_traffic(struct tetra_dmo_rx *rx, const int8_t *bits,
+                         enum tetra_half h1, enum tetra_half h2, uint8_t fn,
+                         uint8_t tn)
 {
     struct tetra_event ev;
     struct tetra_traffic *t = &ev.u.traffic;
 
-    rx->frames_no_occupied = 0;
-    if (!rx->call_addressed && !rx->cfg.promiscuous)
-        return;
     memset(&ev, 0, sizeof(ev));
     ev.type = TETRA_EV_TRAFFIC;
-    t->time = rx->t;
-    t->time.mn = 0;
+    t->time.tn = tn;
+    t->time.fn = fn;
     t->talker_ssi = rx->talker;
     t->circuit_type = rx->circuit_type;
     t->encrypted = rx->call_encrypted;
     t->half[0] = h1;
     t->half[1] = h2;
-    t->bits = rx->tch;
+    t->bits = bits;
     dmo_emit(rx, &ev);
+    /* dmo_emit() reports the current slot; the traffic keeps its own */
+}
+
+/* True while a repeater link is heard: traffic comes in two copies. */
+bool dmo_repeated(const struct tetra_dmo_rx *rx)
+{
+    return rx->rep_frames < DMO_REP_HOLD_FRAMES &&
+           (rx->comm == TETRA_DMO_REP || rx->comm == TETRA_DMO_REP_GATE);
+}
+
+/*
+ * How good a copy of a traffic slot is: speech frames passing their CRC
+ * first, then the training sequence correlation of the burst.
+ */
+static int traffic_score(struct tetra_dmo_rx *rx, const int8_t *bits,
+                         enum tetra_half h1, enum tetra_half h2)
+{
+    int score = rx->burst_corr;
+
+    if (rx->circuit_type == 0 && !rx->call_encrypted) {
+        struct tetra_traffic t;
+        struct tetra_speech sp;
+
+        memset(&t, 0, sizeof(t));
+        t.half[0] = h1;
+        t.half[1] = h2;
+        t.bits = bits;
+        score += 2000 * tetra_speech_decode(&rx->sws, &t, &sp);
+    }
+    return score;
+}
+
+void dmo_traffic(struct tetra_dmo_rx *rx, enum tetra_half h1,
+                 enum tetra_half h2)
+{
+    rx->frames_no_occupied = 0;
+    if (!rx->call_addressed && !rx->cfg.promiscuous)
+        return;
+    if (!dmo_repeated(rx)) {
+        emit_traffic(rx, rx->tch, h1, h2, rx->t.fn, rx->t.tn);
+        return;
+    }
+
+    int score = traffic_score(rx, rx->tch, h1, h2);
+
+    if (rx->t.tn == 1) {
+        /* master link: wait for the repeater's copy */
+        dmo_traffic_flush(rx);
+        memcpy(rx->pend_tch, rx->tch, sizeof(rx->pend_tch));
+        rx->pend.valid = true;
+        rx->pend.fn = rx->t.fn;
+        rx->pend.half[0] = h1;
+        rx->pend.half[1] = h2;
+        rx->pend.score = score;
+        return;
+    }
+    /* slave link: the copy of the master's slot 1 of this frame, if any */
+    if (rx->pend.valid && rx->pend.fn == rx->t.fn && rx->pend.score > score) {
+        dmo_traffic_flush(rx);
+        return;
+    }
+    rx->pend.valid = false;
+    emit_traffic(rx, rx->tch, h1, h2, rx->t.fn, 1);
+}
+
+void dmo_traffic_flush(struct tetra_dmo_rx *rx)
+{
+    if (!rx->pend.valid)
+        return;
+    rx->pend.valid = false;
+    emit_traffic(rx, rx->pend_tch, rx->pend.half[0], rx->pend.half[1],
+                 rx->pend.fn, 1);
 }
 
 void dmo_frame_tick(struct tetra_dmo_rx *rx)
@@ -397,6 +530,8 @@ void dmo_frame_tick(struct tetra_dmo_rx *rx)
 
     if (rx->frames_idle < 0xffff)
         rx->frames_idle++;
+    if (rx->rep_frames < 0xffff)
+        rx->rep_frames++;
     if (rx->frames_no_occupied < 0xffff)
         rx->frames_no_occupied++;
 

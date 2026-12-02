@@ -5,7 +5,11 @@ TETRA library focused on 32-bit MCUs.
 ## Features
 
 - **DMO** (EN 300 396): synchronisation, DMAC, call control, channel
-  state, traffic, TPNI, short data including fragmented messages.
+  state, traffic, TPNI, short data including fragmented messages. Direct
+  MS-MS, and calls through a repeater (DM-REP, type 1A or 1B) or a gateway
+  (DM-GATE, DM-REP/GATE), with their presence signals. On a single-carrier
+  repeater each traffic slot comes twice, from the master and repeated by
+  the repeater: the better copy is reported, once.
 - **TMO downlink** (EN 300 392-2, pi/4-DQPSK): synchronisation, SYSINFO,
   AACH, MAC (association, fragmentation), LLC, MLE (neighbour cells,
   network time), MM (registration, group attachment), CMCE calls, traffic,
@@ -187,7 +191,11 @@ Everything the receiver decodes arrives through the one callback in
   `u.traffic`.
 - `TETRA_EV_MM`, TMO mobility management such as registration and group
   attachment, in `u.mm`.
-- `TETRA_EV_CHANNEL`, a DMO channel state change, in `u.channel`.
+- `TETRA_EV_CHANNEL`, a DMO channel state change, in `u.channel`. `comm`
+  and `relay_addr` tell whether the channel is relayed, and by which
+  repeater or gateway (also in DMO call events).
+- `TETRA_EV_PRESENCE`, a DMO repeater or gateway presence signal, in
+  `u.presence`.
 - `TETRA_EV_PDU`, any other layer 2 or 3 PDU for monitoring, in `u.pdu`.
 - `TETRA_EV_SIGNAL`, a recognised signal that cannot be decoded, such as a
   TMO uplink burst seen while not synchronised.
@@ -331,8 +339,9 @@ The vendored `taa1.c` and `hurdle.c` must be compiled with
 
 About 24 KB of flash for the core receiver, more with crypto or the uplink
 decoder enabled. RAM is the receiver context, measured for Cortex-M at
-5.4 KB for DMO, 6.8 KB for TMO, or 7.3 KB for TMO with crypto, plus 1.6 KB
-for the speech decoder workspace. Receiver sizing is configured
+7.8 KB for DMO (it decodes both copies of a repeated speech slot to pick
+one), 6.8 KB for TMO, or 7.3 KB for TMO with crypto, plus 1.6 KB for the
+speech decoder workspace. Receiver sizing is configured
 with the CMake cache options `TETRA_TMO_MAX_SDU_BITS`,
 `TETRA_DMO_MAX_SDU_BITS`, and `TETRA_TMO_MAX_CALLS`. Stack use stays below
 1 KB plus the callback. `-DTETRA_UPLINK_DECODE=OFF` leaves out the uplink
@@ -384,6 +393,9 @@ are fixed at install time for every program using that copy.
   re-acquires at each burst, so TMO uplink and DMO recordings work too.
 - `tetra_rx`: prints decoded events, optionally writes speech frames.
 - `tetra_gen`: synthetic DMO signal (bits or I/Q).
+- `tetra_tmo_gen`, `tetra_dmo_gen`: TMO downlink, or DMO channel (direct,
+  through a repeater or a gateway), with speech from a file, as I/Q that
+  loops seamlessly, e.g. for an SDR transmitter.
 
 ```bash
 build/tetra_demod -f -20000 -o soft capture.wav capture.soft

@@ -27,6 +27,12 @@ struct dmo_scn {
     uint32_t mni;
     uint32_t src;
     uint32_t dst;
+    /* relaying (EN 300 396-4 / -5); all zero for direct MS-MS */
+    uint8_t comm;      /* communication type 0..3 */
+    bool slave_link;   /* repeater operation: sent on the slave link */
+    bool from_gateway; /* gateway generated message */
+    uint16_t relay;    /* repeater or gateway address */
+    bool pseudo;       /* pseudo SSIs: no MNI through a gateway */
 };
 
 /* Layer 2/3 description of one DMAC-SYNC / DMAC-DATA message. */
@@ -64,6 +70,12 @@ void scn_tch(struct dmo_scn *s, const uint8_t tch[432]);
  * second STCH message. */
 void scn_stch(struct dmo_scn *s, const struct scn_msg *m1,
               const struct scn_msg *m2, const uint8_t tch_half[216]);
+
+/*
+ * DSB with a DPRES-SYNC presence signal of a repeater (comm 1) or gateway
+ * (comm 2, 3), reporting channel state 0..3.
+ */
+void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq);
 
 /* Deterministic pseudo random traffic content for frame fn. */
 void scn_tch_pattern(uint8_t tch[432], unsigned seed);

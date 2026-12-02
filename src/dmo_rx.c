@@ -120,8 +120,8 @@ static void process_dsb(struct tetra_dmo_rx *rx, uint32_t s)
 
 static uint32_t dnb_scramb(const struct tetra_dmo_rx *rx, bool sch_f)
 {
-    if (sch_f && rx->frag.active)
-        return tetra_scramb_init(rx->frag.dcc);
+    if (sch_f && rx->frag[rx->link].active)
+        return tetra_scramb_init(rx->frag[rx->link].dcc);
     return tetra_scramb_init(rx->dcc);
 }
 
@@ -135,11 +135,15 @@ static bool decode_half(struct tetra_dmo_rx *rx, uint32_t pos, uint8_t *out)
 
 static void process_dnb(struct tetra_dmo_rx *rx, uint32_t s, bool train_n)
 {
-    if (!rx->have_dcc && !rx->frag.active)
+    /* slot 1 of either link: the slave link's slot 1 is in the same frame */
+    rx->link_fn = rx->t.fn;
+    rx->link = rx->t.tn == 4;
+
+    if (!rx->have_dcc && !dmo_frag(rx)->active)
         return; /* no colour code: cannot descramble */
 
     if (train_n) {
-        if (rx->traffic && !rx->frag.active) {
+        if (rx->traffic && !dmo_frag(rx)->active) {
             rxcore_copy(&rx->core, s + DMO_DNB_BLK1, rx->tch, 216);
             rxcore_copy(&rx->core, s + DMO_DNB_BLK2, rx->tch + 216, 216);
             lmac_descramble(&rx->ws, rx->tch, TETRA_TCH_BITS,
@@ -196,9 +200,11 @@ static void locked_slot(struct tetra_dmo_rx *rx)
 
     /*
      * DM normal bursts only occur in slot 1 (EN 300 396-2 table 21; on
-     * channel B the master's own slot numbering applies).
+     * channel B the master's own slot numbering applies). Through a
+     * repeater also in the slave link's slot 1, which is the master link's
+     * slot 4 (EN 300 396-4 clause 8.4.1).
      */
-    bool dnb_slot = rx->t.tn == 1;
+    bool dnb_slot = rx->t.tn == 1 || (rx->t.tn == 4 && dmo_repeated(rx));
 
     for (unsigned i = 0; i < sizeof(search_order); i++) {
         int off = search_order[i];
@@ -241,15 +247,19 @@ static void locked_slot(struct tetra_dmo_rx *rx)
     if (kind < 0) {
         if (++rx->idle_slots >= LOCK_LOSS_SLOTS)
             set_lock(rx, false);
-        return;
+    } else {
+        rx->idle_slots = 0;
+        rx->frames_idle = 0;
+        rx->slot_start += (uint32_t)best_off;
+        rx->burst_corr = best;
+        if (kind == 2)
+            process_dsb(rx, rx->slot_start);
+        else
+            process_dnb(rx, rx->slot_start, kind == 0);
     }
-    rx->idle_slots = 0;
-    rx->frames_idle = 0;
-    rx->slot_start += (uint32_t)best_off;
-    if (kind == 2)
-        process_dsb(rx, rx->slot_start);
-    else
-        process_dnb(rx, rx->slot_start, kind == 0);
+    /* A master link traffic slot without the repeater's copy */
+    if (rx->t.tn == 4)
+        dmo_traffic_flush(rx);
 }
 
 /* True if a burst starting at s does not fit the current slot timing. */

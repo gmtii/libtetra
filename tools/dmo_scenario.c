@@ -80,6 +80,29 @@ static void unpack(const uint8_t *packed, uint8_t *bits, unsigned n)
         bits[i] = bit_at(packed, i);
 }
 
+/* Address types: true SSI, or pseudo SSI */
+static unsigned addr_type(const struct dmo_scn *s)
+{
+    return s->pseudo ? 1 : 0;
+}
+
+/* Addresses and MNI of a DMAC-SYNC (SCH/H) or DMAC-DATA header. */
+static void put_addr(const struct dmo_scn *s, uint8_t *pdu, unsigned *pos,
+                     bool no_src)
+{
+    bw_put(pdu, pos, addr_type(s), 2);
+    bw_put(pdu, pos, s->dst, 24);
+    if (no_src) {
+        bw_put(pdu, pos, 2, 2);
+    } else {
+        bw_put(pdu, pos, addr_type(s), 2);
+        bw_put(pdu, pos, s->src, 24);
+    }
+    /* through a gateway, the MNI only comes with a true address */
+    if (s->comm < 2 || !s->pseudo)
+        bw_put(pdu, pos, s->mni, 24);
+}
+
 static unsigned build_sync(struct dmo_scn *s, uint8_t pdu[24],
                            const struct scn_msg *m, bool frag, uint8_t nfrag,
                            unsigned *l3_used)
@@ -90,27 +113,25 @@ static unsigned build_sync(struct dmo_scn *s, uint8_t pdu[24],
     /* SCH/S */
     bw_put(pdu, &pos, 0xd, 4); /* system code */
     bw_put(pdu, &pos, 0, 2);   /* DMAC-SYNC */
-    bw_put(pdu, &pos, 0, 2);   /* direct MS-MS */
-    bw_put(pdu, &pos, 0, 2);   /* reserved */
-    bw_put(pdu, &pos, 0, 2);   /* A/B usage */
+    bw_put(pdu, &pos, s->comm, 2);
+    /* master/slave link flag (1: master), gateway generated message flag */
+    bw_put(pdu, &pos, (s->comm & 1) && !s->slave_link, 1);
+    bw_put(pdu, &pos, s->comm >= 2 && s->from_gateway, 1);
+    bw_put(pdu, &pos, 0, 2); /* A/B usage */
     bw_put(pdu, &pos, s->tn - 1u, 2);
     bw_put(pdu, &pos, s->fn, 5);
     bw_put(pdu, &pos, 0, 2); /* no encryption */
     bw_put(pdu, &pos, 0, 32);
     bw_put(pdu, &pos, 0, 7);
     /* SCH/H */
-    bw_put(pdu, &pos, 0, 10);
+    bw_put(pdu, &pos, s->comm ? s->relay : 0, 10);
     fillpos = pos;
     bw_put(pdu, &pos, 0, 1);
     bw_put(pdu, &pos, frag, 1);
     if (frag)
         bw_put(pdu, &pos, nfrag, 4);
     bw_put(pdu, &pos, m->frame_countdown, 2);
-    bw_put(pdu, &pos, 0, 2);
-    bw_put(pdu, &pos, s->dst, 24);
-    bw_put(pdu, &pos, 0, 2);
-    bw_put(pdu, &pos, s->src, 24);
-    bw_put(pdu, &pos, s->mni, 24);
+    put_addr(s, pdu, &pos, false);
     bw_put(pdu, &pos, m->msg_type, 5);
 
     avail = 184 - pos;
@@ -161,7 +182,46 @@ unsigned scn_dsb_frag(struct dmo_scn *s, const struct scn_msg *m, uint8_t nfrag)
 
 static uint32_t dcc(const struct dmo_scn *s)
 {
-    return tetra_scramb_init(tetra_dmo_colour_code(s->mni, s->src));
+    uint32_t key = s->comm >= 2 ? s->relay : s->mni;
+
+    return tetra_scramb_init(tetra_dmo_colour_code(key, s->src));
+}
+
+void scn_dpres(struct dmo_scn *s, uint8_t state, bool two_freq)
+{
+    uint8_t pdu[24];
+    unsigned pos = 0;
+    bool gw = s->comm >= 2;
+
+    memset(pdu, 0, sizeof(pdu));
+    /* SCH/S */
+    bw_put(pdu, &pos, 0xd, 4);
+    bw_put(pdu, &pos, 1, 2); /* DPRES-SYNC */
+    bw_put(pdu, &pos, s->comm, 2);
+    bw_put(pdu, &pos, 0, 1); /* M-DMO */
+    if (gw) {
+        bw_put(pdu, &pos, 1, 1);            /* SwMI available */
+        bw_put(pdu, &pos, s->comm == 3, 1); /* DM-REP function */
+    } else {
+        bw_put(pdu, &pos, 0, 2);
+    }
+    bw_put(pdu, &pos, two_freq, 1);
+    bw_put(pdu, &pos, 0, 2);                 /* operating modes */
+    bw_put(pdu, &pos, two_freq ? 21 : 0, 6); /* uplink spacing */
+    bw_put(pdu, &pos, (s->comm & 1) && !s->slave_link, 1);
+    bw_put(pdu, &pos, 0, 2); /* channel usage */
+    bw_put(pdu, &pos, state, 2);
+    bw_put(pdu, &pos, s->tn - 1u, 2);
+    bw_put(pdu, &pos, s->fn, 5);
+    bw_put(pdu, &pos, 4, 3); /* power class */
+    pos = 60;
+    /* SCH/H */
+    bw_put(pdu, &pos, s->relay, 10);
+    bw_put(pdu, &pos, s->mni, 24);
+    bw_put(pdu, &pos, 3, 2); /* validity: not limited */
+    bw_put(pdu, &pos, 0, 6);
+    bw_put(pdu, &pos, 4, 3); /* maximum DM-MS power class */
+    send_dsb(s, pdu);
 }
 
 unsigned scn_schf_frag(struct dmo_scn *s, const struct scn_msg *m,
@@ -215,15 +275,7 @@ static void build_data(struct dmo_scn *s, uint8_t pdu[16],
     bw_put(pdu, &pos, 0, 1); /* not a null PDU */
     bw_put(pdu, &pos, m->frame_countdown, 2);
     bw_put(pdu, &pos, 0, 2);
-    bw_put(pdu, &pos, 0, 2);
-    bw_put(pdu, &pos, s->dst, 24);
-    if (m->no_src) {
-        bw_put(pdu, &pos, 2, 2);
-    } else {
-        bw_put(pdu, &pos, 0, 2);
-        bw_put(pdu, &pos, s->src, 24);
-    }
-    bw_put(pdu, &pos, s->mni, 24);
+    put_addr(s, pdu, &pos, m->no_src);
     bw_put(pdu, &pos, m->msg_type, 5);
     n = m->l3_bits < 124 - pos ? m->l3_bits : 124 - pos;
     bits_copy(pdu, pos, m->l3, 0, n);

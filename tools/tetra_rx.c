@@ -51,6 +51,8 @@ static const char *mm_what[] = {
     "MM-STATUS",
 };
 
+static const char *const dmo_comm[] = { "direct", "DM-REP", "DM-GATE",
+                                        "DM-REP/GATE" };
 static const char *chan_state[] = { "FREE", "OCCUPIED", "RESERVED",
                                     "SDS-OCCUPIED" };
 
@@ -183,10 +185,26 @@ static void on_event(void *user, const struct tetra_event *ev)
         break;
     }
     case TETRA_EV_CHANNEL:
-        printf("CHANNEL %s master %u prio %u\n",
-               chan_state[ev->u.channel.state], ev->u.channel.master_ssi,
-               ev->u.channel.priority);
+        printf("CHANNEL %s master %u prio %u", chan_state[ev->u.channel.state],
+               ev->u.channel.master_ssi, ev->u.channel.priority);
+        if (ev->u.channel.comm != TETRA_DMO_DIRECT)
+            printf(" via %s %u", dmo_comm[ev->u.channel.comm],
+                   ev->u.channel.relay_addr);
+        printf("\n");
         break;
+    case TETRA_EV_PRESENCE: {
+        const struct tetra_presence *p = &ev->u.presence;
+
+        printf("PRESENCE %s %u MNI %u %s, %s link", dmo_comm[p->comm],
+               p->relay_addr, p->mni, chan_state[p->state],
+               p->master_link ? "master" : "slave");
+        if (p->two_frequency)
+            printf(", two frequencies (spacing %u)", p->uplink_spacing);
+        if (p->comm >= TETRA_DMO_GATE)
+            printf(", SwMI %s", p->swmi_available ? "available" : "lost");
+        printf("\n");
+        break;
+    }
     case TETRA_EV_CALL: {
         const struct tetra_call *k = &ev->u.call;
 
@@ -196,6 +214,9 @@ static void on_event(void *user, const struct tetra_event *ev)
                k->encrypted ? " ENCRYPTED" : "", k->cause);
         if (k->status != TETRA_CALL_ST_NONE)
             printf(" status %u", k->status);
+        if (ev->mode == TETRA_MODE_DMO && k->comm != TETRA_DMO_DIRECT)
+            printf(" via %s %u%s", dmo_comm[k->comm], k->relay_addr,
+                   k->from_gateway ? " (from gateway)" : "");
         printf("\n");
         break;
     }
