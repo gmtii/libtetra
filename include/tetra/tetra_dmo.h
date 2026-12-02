@@ -59,6 +59,7 @@ struct tetra_dmo_rx {
     bool locked;
     bool cand;
     uint16_t idle_slots;
+    uint32_t crc_ok; /* blocks that passed their CRC */
     uint32_t slot_start;
     uint32_t cand_start;
     struct tetra_time t;
@@ -186,6 +187,14 @@ enum tetra_dmo_chan_state tetra_dmo_channel(const struct tetra_dmo_rx *rx);
  * @return true while a DM timing reference is held.
  */
 bool tetra_dmo_locked(const struct tetra_dmo_rx *rx);
+
+/**
+ * \brief Number of blocks that passed their CRC since initialisation.
+ *
+ * @param rx: receiver context.
+ * @return count, wraps around.
+ */
+uint32_t tetra_dmo_crc_ok(const struct tetra_dmo_rx *rx);
 
 #ifdef __cplusplus
 }

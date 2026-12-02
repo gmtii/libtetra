@@ -68,6 +68,22 @@ bool tetra_dmo_locked(const struct tetra_dmo_rx *rx)
     return rx->locked;
 }
 
+uint32_t tetra_dmo_crc_ok(const struct tetra_dmo_rx *rx)
+{
+    return rx->crc_ok;
+}
+
+/*
+ * A block passed its CRC: the channel is there. A training sequence alone
+ * does not tell, a TMO downlink has the same ones.
+ */
+static void alive(struct tetra_dmo_rx *rx)
+{
+    rx->crc_ok++;
+    rx->idle_slots = 0;
+    rx->frames_idle = 0;
+}
+
 static void set_lock(struct tetra_dmo_rx *rx, bool locked)
 {
     struct tetra_event ev;
@@ -116,6 +132,7 @@ static void process_dsb(struct tetra_dmo_rx *rx, uint32_t s)
     rxcore_copy(&rx->core, s + DMO_DSB_BLK2, b, 216);
     if (!lmac_decode(&rx->ws, LMAC_SCH_H, b, tetra_scramb_init(0), rx->blk[1]))
         return;
+    alive(rx);
     /* DMAC-SYNC spans SCH/S (60 bits) and SCH/H (124 bits). */
     memset(rx->sync_pdu, 0, sizeof(rx->sync_pdu));
     bits_copy(rx->sync_pdu, 0, rx->blk[0], 0, 60);
@@ -135,7 +152,10 @@ static bool decode_half(struct tetra_dmo_rx *rx, uint32_t pos, uint8_t *out)
     int8_t *b = rx->ws.in;
 
     rxcore_copy(&rx->core, pos, b, 216);
-    return lmac_decode(&rx->ws, LMAC_SCH_H, b, dnb_scramb(rx, false), out);
+    if (!lmac_decode(&rx->ws, LMAC_SCH_H, b, dnb_scramb(rx, false), out))
+        return false;
+    alive(rx);
+    return true;
 }
 
 static void process_dnb(struct tetra_dmo_rx *rx, uint32_t s, bool train_n)
@@ -163,6 +183,8 @@ static void process_dnb(struct tetra_dmo_rx *rx, uint32_t s, bool train_n)
         rxcore_copy(&rx->core, s + DMO_DNB_BLK2, b + 216, 216);
         ok = lmac_decode(&rx->ws, LMAC_SCH_F, b, dnb_scramb(rx, true),
                          rx->blk[0]);
+        if (ok)
+            alive(rx);
         dmo_mac_dnb(rx, DMO_SCH_F, rx->blk[0], 268, ok);
         return;
     }
@@ -249,12 +271,11 @@ static void locked_slot(struct tetra_dmo_rx *rx)
         }
     }
 
-    if (kind < 0) {
-        if (++rx->idle_slots >= LOCK_LOSS_SLOTS)
-            set_lock(rx, false);
-    } else {
-        rx->idle_slots = 0;
-        rx->frames_idle = 0;
+    if (++rx->idle_slots >= LOCK_LOSS_SLOTS) {
+        set_lock(rx, false);
+        return;
+    }
+    if (kind >= 0) {
         rx->slot_start += (uint32_t)best_off;
         rx->burst_corr = best;
         if (kind == 2)

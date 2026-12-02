@@ -447,3 +447,35 @@ TEST_CASE("DMO and TMO receivers leave each other's signal alone", "[dmo]")
         tetra_dmo_push_bits(&dmo, slot, 510);
     REQUIRE(locks == 1);
 }
+
+TEST_CASE("DMO receiver does not hold its lock on a TMO downlink", "[dmo]")
+{
+    static struct tetra_dmo_rx dmo;
+    struct tetra_rx_config k = promisc();
+    std::vector<slot_rec> v;
+    uint8_t blk[216], bb[30] = {}, slot[510];
+
+    tetra_dmo_init(&dmo, &k);
+    record(v, 0, false, false);
+    for (auto &sl : v)
+        tetra_dmo_push_bits(&dmo, sl.bits.data(), 510);
+    REQUIRE(tetra_dmo_locked(&dmo));
+    /*
+     * Normal and sync downlink bursts, where their training sequences fall
+     * on those of DM synchronisation bursts
+     */
+    tetra_dmo_push_bits(&dmo, v[0].bits.data(), 34);
+    for (unsigned i = 0; i < 400; i++) {
+        uint8_t t1[60] = { 0, 0, 0, 1 }, sb[120];
+
+        for (unsigned j = 0; j < 216; j++)
+            blk[j] = (i * 31 + j * j * 7) >> 3 & 1;
+        tetra_encode_sch(TETRA_SCH_S, t1, tetra_scramb_init(0), sb);
+        if (i % 8 < 4)
+            tetra_tmo_build_sb(slot, sb, bb, blk);
+        else
+            tetra_tmo_build_ndb(slot, blk, bb, blk, i & 1);
+        tetra_dmo_push_bits(&dmo, slot, 510);
+    }
+    REQUIRE_FALSE(tetra_dmo_locked(&dmo));
+}

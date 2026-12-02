@@ -33,8 +33,7 @@ The TEA API exposes keystream generation, TB5 derivation, TA61 identity
 decryption and a TMO receiver key-provider interface. TMO signalling and
 speech can be decrypted when the application provides the correct provisioned
 key, and encrypted MAC identities resolved when it provides the cell CCK.
-Not supported: D8PSK/QAM, DM-GATE operation, transmitting through a
-DM-REP. Circuit mode data is delivered undecoded.
+Not supported: D8PSK/QAM, type 2 DM-REPs, transmitting. Circuit mode data is delivered undecoded.
 
 ## Usage
 
